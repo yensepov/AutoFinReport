@@ -245,15 +245,19 @@ def parse_ai_response_with_repair(response_content: str, batch_num: int):
 
 # --- КОНСТАНТЫ И СПРАВОЧНИКИ ---
 MODEL_PRICES = {
+    "gpt-4.1": {"input": 2.00, "output": 8.00},
+    "gpt-4.1-mini": {"input": 0.40, "output": 1.60},
+    "gpt-4.1-nano": {"input": 0.10, "output": 0.40},
+    "gpt-4o": {"input": 2.225, "output": 12.50},
     "gpt-4o-mini": {"input": 0.15, "output": 0.60},
-    "gpt-4o": {"input": 2.50, "output": 10.00},
-    "o1-mini": {"input": 1.10, "output": 4.40},
 }
 
 MODEL_CONTEXTS = {
-    "gpt-4o-mini": "Быстрая и экономичная модель для стандартного анализа",
-    "gpt-4o": "Продвинутая модель с лучшей точностью для сложных транзакций",
-    "o1-mini": "Модель с улучшенным логическим мышлением"
+    "gpt-4.1": "Продвинутая модель для сложных транзакций",
+    "gpt-4.1-mini": "Быстрая версия gpt-4.1",
+    "gpt-4.1-nano": "Сверхбыстрая версия gpt-4.1",
+    "gpt-4o": "Стабильная модель предыдущего поколения",
+    "gpt-4o-mini": "Экономичная модель для стандартного анализа",
 }
 
 KEYWORDS = {
@@ -721,6 +725,21 @@ def validate_ai_categories(df: pd.DataFrame) -> pd.DataFrame:
     return df_validated
 
 
+def safe_dataframe(df: pd.DataFrame, **kwargs) -> None:
+    """Безопасный вывод dataframe в Streamlit даже при смешанных типах."""
+    try:
+        df_safe = df.copy()
+        for col in df_safe.columns:
+            if df_safe[col].dtype == object:
+                df_safe[col] = df_safe[col].astype(str)
+        st.dataframe(df_safe, **kwargs)
+    except Exception as e:
+        logger.warning(f"Ошибка отображения таблицы, показываем как текст: {e}")
+        st.dataframe(df.astype(str), **kwargs)
+
+
+
+
 @st.cache_data(show_spinner=False)
 def load_excel_template(template_path: str):
     """Загрузка шаблона Excel с кешированием"""
@@ -897,41 +916,58 @@ st.markdown('<p class="sub-header">Профессиональный анализ
 
 # --- САЙДБАР ---
 with st.sidebar:
-    st.image("https://cdn-icons-png.flaticon.com/512/3135/3135715.png", width=80)
     st.markdown("### Настройки")
 
     with st.expander("ℹ️ О моделях", expanded=True):
+        sorted_models = sorted(
+            MODEL_PRICES.keys(),
+            key=lambda m: (MODEL_PRICES[m]["input"] + MODEL_PRICES[m]["output"], MODEL_PRICES[m]["input"])
+        )
         selected_model = st.selectbox(
             "Выберите модель AI",
-            list(MODEL_PRICES.keys()),
+            sorted_models,
+            index=0,
             format_func=lambda
-                x: f"{x} ({MODEL_PRICES[x]['input'] * 1000:.1f}¢/1M вход | {MODEL_PRICES[x]['output'] * 1000:.1f}¢/1M выход)"
+                x: f"{x} (${MODEL_PRICES[x]['input']:.2f}/1M вход | ${MODEL_PRICES[x]['output']:.2f}/1M выход)"
         )
         st.caption(MODEL_CONTEXTS.get(selected_model, ""))
 
     api_key = st.text_input("🔑 OpenAI API Key", type="password",
                             help="Введите ваш API ключ от OpenAI")
 
+    with st.expander("📘 Расширенные инструкции", expanded=False):
+        st.markdown("""
+**Что умеет программа**
+- Загружает банковские выписки (Excel/CSV), объединяет несколько файлов в один анализ.
+- Автоматически определяет формат выписки и находит ключевые колонки.
+- Рассчитывает сумму операции и тип (доход/расход).
+- Классифицирует операции по ДДС и ОПиУ через AI и формирует комментарии.
+- Показывает статистику, фильтры и экспорт результатов.
+
+**Что нужно от пользователя**
+- Указать описание бизнеса или нюансы по операциям (чтобы AI учитывал специфику).
+- Выбрать модель и ввести OpenAI API Key.
+- Загрузить одну или несколько выписок.
+- При необходимости проверить/исправить категории в результатах.
+
+**Как получить OpenAI API Key**
+1. Откройте сайт `platform.openai.com` и войдите в аккаунт.
+2. Перейдите в раздел **API Keys**.
+3. Нажмите **Create new secret key**.
+4. Скопируйте ключ и вставьте его в поле выше.
+5. Сохраните ключ у себя — повторно его показать нельзя.
+""")
+
     with st.expander("⚙️ Настройки анализа", expanded=False):
         batch_size = st.slider("Размер батча для AI", 10, 100, 30,
                                help="Количество транзакций за один запрос к AI")
+        max_completion_tokens = st.slider(
+            "Макс. токенов ответа",
+            200, 8000, 2000, 200,
+            help="Если получаете ошибку лимита ответа, увеличьте значение или уменьшите размер батча"
+        )
         max_transactions = st.number_input("Макс. транзакций", 100, 10000, 1000,
                                            help="Ограничение для быстрого тестирования")
-
-    with st.expander("📚 Инструкция", expanded=False):
-        st.markdown("""
-        1. **Загрузите** банковские выписки в Excel
-        2. **Опишите** ваш бизнес
-        3. **Нажмите** "Запустить анализ"
-        4. **Скачайте** результаты
-
-        Поддерживаемые форматы:
-        - Excel (.xlsx, .xls)
-        - Автоопределение колонок
-        - Мультифайловая загрузка
-        
-        OpenAI API Key можете получить на сайте **platform.openai.com**
-        """)
 
     st.markdown("---")
     if st.session_state.state.final_df is not None:
@@ -952,6 +988,13 @@ with tab1:
         placeholder="Пример: Оптовая торговля строительными материалами. Основные клиенты - строительные компании. Основные расходы - закупка товаров, аренда склада, зарплата сотрудников...",
         height=100,
         help="Чем детальнее описание, тем точнее анализ"
+    )
+
+    ops_context = st.text_area(
+        "**Нюансы по операциям (необязательно)**",
+        placeholder="Пример: Переводы с инвестсчета считать выручкой. Поступления от учредителя считать займом. Оплата личных расходов учитывать как прочие расходы...",
+        height=90,
+        help="Любые правила/исключения для классификации операций"
     )
 
     start_row = st.number_input(
@@ -1004,7 +1047,7 @@ with tab1:
 
                 with st.expander("🔍 Просмотр структуры данных", expanded=True):
                     st.write("**Первые 5 строк:**")
-                    st.dataframe(df_normalized.head(), width='stretch')
+                    safe_dataframe(df_normalized.head(), width='stretch')
 
                     st.write("**Информация о колонках:**")
                     col_info = pd.DataFrame({
@@ -1012,7 +1055,7 @@ with tab1:
                         'Тип данных': df_normalized.dtypes.values,
                         'Непустых значений': df_normalized.notna().sum().values,
                     })
-                    st.dataframe(col_info, width='stretch', hide_index=True)
+                    safe_dataframe(col_info, width='stretch', hide_index=True)
 
                 df_normalized['temp_id'] = range(len(df_normalized))
                 found_cols = find_columns(df_normalized)
@@ -1044,7 +1087,7 @@ with tab1:
                                 preview_cols.append(found_cols['desc'])
                             preview_cols.extend(['Transaction_Type', 'Amount_Calculated'])
 
-                            st.dataframe(
+                            safe_dataframe(
                                 enhanced_df[preview_cols].head(20),
                                 width='stretch',
                                 hide_index=True
@@ -1054,8 +1097,8 @@ with tab1:
                                      use_container_width=True):
                             if not api_key:
                                 st.error("🔑 Введите API ключ в сайдбаре!")
-                            elif not biz_context.strip():
-                                st.error("📝 Опишите ваш бизнес для точного анализа!")
+                            elif not biz_context.strip() and not ops_context.strip():
+                                st.error("📝 Укажите описание бизнеса или нюансы по операциям для точного анализа!")
                             else:
                                 client = OpenAI(api_key=api_key)
 
@@ -1077,14 +1120,16 @@ with tab1:
 Твоя задача: классифицировать каждую банковскую операцию в ДВЕ категории (ДДС и ОПиУ) и дать краткий комментарий.
 
 КОНТЕКСТ БИЗНЕСА: {biz_context if biz_context else 'Общая торговая компания.'}
+НЮАНСЫ ОПЕРАЦИЙ: {ops_context if ops_context else 'Нет дополнительных нюансов.'}
 
 СТРОГИЕ ПРАВИЛА:
 1. Используй ТОЛЬКО названия из списка ДДС для 'Category_DDS'.
 2. Используй ТОЛЬКО названия из списка ОПиУ для 'Category_OPiU'.
 3. Предоставь краткое обоснование в 'AI_Comment' (максимум 2 предложения).
-4. Если операция внутренняя или нерелевантная, используй 'Не учитывается'.
-5. ВСЕГДА возвращай ВАЛИДНЫЙ JSON с ключом 'results' содержащим список объектов.
-6. НЕ добавляй никакого дополнительного текста кроме JSON.
+4. Если в КОНТЕКСТЕ БИЗНЕСА или НЮАНСАХ ОПЕРАЦИЙ указаны исключения или правила для любых операций — ОБЯЗАТЕЛЬНО применяй эти указания при выборе КАТЕГОРИЙ ДДС и ОПиУ, не только в комментарии.
+5. Если операция внутренняя или нерелевантная, используй 'Не учитывается', если это не противоречит контекстам выше.
+6. ВСЕГДА возвращай ВАЛИДНЫЙ JSON с ключом 'results' содержащим список объектов.
+7. НЕ добавляй никакого дополнительного текста кроме JSON.
 
 ФОРМАТ ОБЪЕКТА (каждый объект должен быть именно в таком формате):
 {{
@@ -1101,30 +1146,72 @@ with tab1:
 
                                     for i in range(0, len(to_analyze), batch_size):
                                         chunk = to_analyze.iloc[i:i + batch_size].to_dict(orient='records')
+                                        batch_num = i // batch_size + 1
+                                        sent_ids = [int(x['temp_id']) for x in chunk if 'temp_id' in x]
 
                                         status_text.text(
                                             f"📊 Анализ транзакций {i + 1}-{min(i + batch_size, len(to_analyze))} из {len(to_analyze)}")
 
                                         try:
-                                            response = client.chat.completions.create(
-                                                model=selected_model,
-                                                messages=[
-                                                    {"role": "system", "content": sys_msg},
-                                                    {"role": "user",
-                                                     "content": f"ДАННЫЕ ДЛЯ АНАЛИЗА: {chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
-                                                ],
-                                                response_format={"type": "json_object"},
-                                                temperature=0.1,
-                                                max_tokens=2000,
-                                                seed=12345  # Для стабильности ответов
-                                            )
+                                            try:
+                                                response = client.chat.completions.create(
+                                                    model=selected_model,
+                                                    messages=[
+                                                        {"role": "system", "content": sys_msg},
+                                                        {"role": "user",
+                                                         "content": f"ДАННЫЕ ДЛЯ АНАЛИЗА: {chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
+                                                    ],
+                                                    response_format={"type": "json_object"},
+                                                    temperature=1,
+                                                    max_completion_tokens=max_completion_tokens,
+                                                    seed=12345  # Для стабильности ответов
+                                                )
+                                            except Exception as e:
+                                                msg = str(e)
+                                                if "max_tokens" in msg or "model output limit was reached" in msg:
+                                                    higher_tokens = min(max_completion_tokens * 2, 8000)
+                                                    if higher_tokens > max_completion_tokens:
+                                                        response = client.chat.completions.create(
+                                                            model=selected_model,
+                                                            messages=[
+                                                                {"role": "system", "content": sys_msg},
+                                                                {"role": "user",
+                                                                 "content": f"ДАННЫЕ ДЛЯ АНАЛИЗА: {chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
+                                                            ],
+                                                            response_format={"type": "json_object"},
+                                                            temperature=1,
+                                                            max_completion_tokens=higher_tokens,
+                                                            seed=12345
+                                                        )
+                                                    else:
+                                                        raise
+                                                else:
+                                                    raise
 
                                             total_tokens['prompt'] += response.usage.prompt_tokens
                                             total_tokens['completion'] += response.usage.completion_tokens
 
-                                            response_content = response.choices[0].message.content.strip()
-                                            batch_num = i // batch_size + 1
-
+                                            response_content = response.choices[0].message.content
+                                            if not response_content or not response_content.strip():
+                                                logger.warning(f"Батч {batch_num}: Пустой ответ от AI, повторяем запрос")
+                                                retry_empty_resp = client.chat.completions.create(
+                                                    model=selected_model,
+                                                    messages=[
+                                                        {"role": "system", "content": sys_msg},
+                                                        {"role": "user",
+                                                         "content": f"ПОВТОР: верни валидный JSON с ключом 'results' для этих транзакций: {chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
+                                                    ],
+                                                    response_format={"type": "json_object"},
+                                                    temperature=1,
+                                                    max_completion_tokens=2000,
+                                                    seed=12345
+                                                )
+                                                response_content = retry_empty_resp.choices[0].message.content
+                                            if not response_content or not response_content.strip():
+                                                logger.error(f"Батч {batch_num}: Пустой ответ от AI после повтора")
+                                                st.error(f"Пустой ответ от AI в батче {batch_num}. Остановлено.")
+                                                raise RuntimeError("Пустой ответ от AI")
+                                            response_content = response_content.strip()
                                             # Отладка JSON
                                             is_balanced = debug_ai_response(response_content, batch_num)
 
@@ -1179,8 +1266,6 @@ with tab1:
                                                             valid_results.append(item)
 
                                                 # Список temp_id, который мы отправляли в этом батче
-                                                sent_ids = [int(x['temp_id']) for x in chunk if 'temp_id' in x]
-
                                                 if valid_results:
                                                     ai_results.extend(valid_results)
                                                     logger.info(
@@ -1202,8 +1287,8 @@ with tab1:
                                                                     {"role": "user", "content": f"ПОВТОРНАЯ ЗАПРОС: пожалуйста, классифицируй эти транзакции и верни JSON 'results' как раньше: {retry_chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
                                                                 ],
                                                                 response_format={"type": "json_object"},
-                                                                temperature=0.0,
-                                                                max_tokens=1000,
+                                                                temperature=1,
+                                                                max_completion_tokens=min(max_completion_tokens, 1000),
                                                                 seed=12345
                                                             )
 
@@ -1264,6 +1349,7 @@ with tab1:
                                             ai_df['temp_id'] = pd.to_numeric(ai_df['temp_id'], errors='coerce').astype('Int64')
                                             ai_df = ai_df.drop_duplicates(subset=['temp_id'], keep='last')
                                             final_df = enhanced_df.merge(ai_df, on='temp_id', how='left')
+                                            final_df = validate_ai_categories(final_df)
 
                                             # Показываем предупреждение, если были автозаполненные записи
                                             auto_filled_count = 0
@@ -1305,7 +1391,7 @@ with tab1:
                                                 result_cols.append('Amount_Calculated')
 
                                             if result_cols:
-                                                st.dataframe(
+                                                safe_dataframe(
                                                     final_df[result_cols].head(10),
                                                     width='stretch',
                                                     hide_index=True
@@ -1422,7 +1508,7 @@ with tab2:
             display_cols.append('Amount_Calculated')
 
         if display_cols:
-            st.dataframe(
+            safe_dataframe(
                 filtered_df[display_cols],
                 width='stretch',
                 hide_index=True,
@@ -1598,7 +1684,7 @@ with tab3:
                     top_transactions = df.nlargest(5, 'Amount_Calculated')[
                         [st.session_state.state.column_mapping.get('desc'), 'Amount_Calculated', 'Category_DDS']
                     ]
-                    st.dataframe(top_transactions, width='stretch', hide_index=True)
+                    safe_dataframe(top_transactions, width='stretch', hide_index=True)
 
         st.markdown("#### ℹ️ Информация о данных")
         info_cols = st.columns(3)
@@ -1628,6 +1714,7 @@ st.markdown("---")
 st.markdown("""
 <div style="text-align: center; color: #6B7280; font-size: 0.9rem;">
 <p>AI Фин-Аналитик Pro v2.0 | Профессиональный инструмент для финансового анализа банковских операций</p>
-<p>Поддержка: Казахстан 🇰🇿 | Точность классификации: 95%+ | Безопасность: локальная обработка</p>
+<p>Поддержка: Казахстан 🇰🇿 | Точность классификации: 95%+ (зависит от модели и полноты входных данных)</p>
+<p>Разработчик: yensepov@gmail.com</p>
 </div>
 """, unsafe_allow_html=True)
