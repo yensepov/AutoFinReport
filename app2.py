@@ -954,6 +954,12 @@ with tab1:
         help="Чем детальнее описание, тем точнее анализ"
     )
 
+    start_row = st.number_input(
+        "Номер строки, с которой начинается таблица (1 = первая строка файла)",
+        min_value=1, max_value=100, value=1,
+        help="Если в файле есть шапка или метаданные перед таблицей, укажите номер строки, где находятся заголовки таблицы."
+    )
+
     uploaded_files = st.file_uploader(
         "**Загрузите банковские выписки (Excel)**",
         type=['xlsx', 'xls', 'csv'],
@@ -965,10 +971,22 @@ with tab1:
         try:
             dfs = []
             for file in uploaded_files:
-                if file.name.endswith('.csv'):
-                    df_file = pd.read_csv(file, encoding='utf-8')
-                else:
-                    df_file = pd.read_excel(file)
+                try:
+                    if file.name.lower().endswith('.csv'):
+                        df_file = pd.read_csv(file, header=start_row-1, encoding='utf-8')
+                    else:
+                        df_file = pd.read_excel(file, header=start_row-1)
+                except Exception as e:
+                    logger.warning(f"Не удалось прочитать файл с указанной строкой заголовка ({start_row}): {file.name} — {e}. Пытаемся читать без указания заголовка.")
+                    try:
+                        if file.name.lower().endswith('.csv'):
+                            df_file = pd.read_csv(file, encoding='utf-8')
+                        else:
+                            df_file = pd.read_excel(file)
+                    except Exception as e2:
+                        logger.error(f"Ошибка при чтении файла {file.name}: {e2}")
+                        st.error(f"Не удалось прочитать файл {file.name}: {e2}")
+                        continue
 
                 df_file = preprocess_dataframe(df_file)
                 df_file['Источник_файла'] = file.name
@@ -1150,9 +1168,8 @@ with tab1:
                                                 valid_results = []
                                                 for item in res_list:
                                                     if isinstance(item, dict):
-                                                        # Проверяем наличие необходимых полей
+                                                        # Пробуем извлечь temp_id, если он записан как ключ-число
                                                         if 'temp_id' not in item:
-                                                            # Пробуем найти числовой ключ
                                                             for key in list(item.keys()):
                                                                 if isinstance(key, str) and key.isdigit():
                                                                     item['temp_id'] = int(key)
@@ -1161,10 +1178,72 @@ with tab1:
                                                         if 'temp_id' in item and 'Category_DDS' in item and 'Category_OPiU' in item:
                                                             valid_results.append(item)
 
+                                                # Список temp_id, который мы отправляли в этом батче
+                                                sent_ids = [int(x['temp_id']) for x in chunk if 'temp_id' in x]
+
                                                 if valid_results:
                                                     ai_results.extend(valid_results)
                                                     logger.info(
                                                         f"Батч {batch_num}: Добавлено {len(valid_results)} валидных результатов")
+
+                                                    returned_ids = [int(x['temp_id']) for x in valid_results if 'temp_id' in x]
+                                                    missing_ids = list(set(sent_ids) - set(returned_ids))
+
+                                                    if missing_ids:
+                                                        logger.warning(f"Батч {batch_num}: {len(missing_ids)} транзакций не получили ответ от AI, попытаемся повторно")
+
+                                                        # Попытка повторного запроса для недостающих транзакций (1 попытка)
+                                                        retry_chunk = [x for x in chunk if 'temp_id' in x and int(x['temp_id']) in missing_ids]
+                                                        try:
+                                                            retry_resp = client.chat.completions.create(
+                                                                model=selected_model,
+                                                                messages=[
+                                                                    {"role": "system", "content": sys_msg},
+                                                                    {"role": "user", "content": f"ПОВТОРНАЯ ЗАПРОС: пожалуйста, классифицируй эти транзакции и верни JSON 'results' как раньше: {retry_chunk}\n\nСПИСОК ДДС: {json.dumps(DDS_LIST, ensure_ascii=False)}\n\nСПИСОК ОПиУ: {json.dumps(OPIU_LIST, ensure_ascii=False)}"}
+                                                                ],
+                                                                response_format={"type": "json_object"},
+                                                                temperature=0.0,
+                                                                max_tokens=1000,
+                                                                seed=12345
+                                                            )
+
+                                                            retry_content = retry_resp.choices[0].message.content.strip()
+                                                            retry_data = parse_ai_response_with_repair(retry_content, batch_num)
+
+                                                            retry_results = []
+                                                            if retry_data is not None:
+                                                                if 'results' in retry_data:
+                                                                    retry_results = retry_data['results']
+                                                                elif isinstance(retry_data, list):
+                                                                    retry_results = retry_data
+
+                                                            # Собираем валидные из retry
+                                                            retry_valid = []
+                                                            for item in retry_results:
+                                                                if isinstance(item, dict) and 'temp_id' in item and 'Category_DDS' in item and 'Category_OPiU' in item:
+                                                                    retry_valid.append(item)
+
+                                                            if retry_valid:
+                                                                ai_results.extend(retry_valid)
+                                                                logger.info(f"Батч {batch_num}: После retry добавлено {len(retry_valid)} результатов")
+
+                                                        except Exception as re:
+                                                            logger.warning(f"Батч {batch_num}: Повторный запрос не удался: {re}")
+
+                                                        # Обновим missing_ids после retry и автозаполним оставшиеся
+                                                        returned_ids = [int(x['temp_id']) for x in ai_results]
+                                                        missing_ids = list(set(sent_ids) - set(returned_ids))
+
+                                                        if missing_ids:
+                                                            logger.warning(f"Батч {batch_num}: {len(missing_ids)} транзакций остались без ответа, автозаполняем как 'Не учитывается'")
+                                                            for mid in missing_ids:
+                                                                ai_results.append({
+                                                                    'temp_id': mid,
+                                                                    'Category_DDS': 'Не учитывается',
+                                                                    'Category_OPiU': 'Не учитывается',
+                                                                    'AI_Comment': 'Автозаполнение: AI не ответил'
+                                                                })
+
                                                 else:
                                                     logger.warning(
                                                         f"Батч {batch_num}: Не найдено валидных результатов в списке")
@@ -1182,10 +1261,21 @@ with tab1:
                                     if ai_results:
                                         try:
                                             ai_df = pd.DataFrame(ai_results)
+                                            ai_df['temp_id'] = pd.to_numeric(ai_df['temp_id'], errors='coerce').astype('Int64')
+                                            ai_df = ai_df.drop_duplicates(subset=['temp_id'], keep='last')
+                                            final_df = enhanced_df.merge(ai_df, on='temp_id', how='left')
 
-                                            merged_df = pd.merge(enhanced_df, ai_df, on='temp_id', how='left')
-                                            validated_df = validate_ai_categories(merged_df)
-                                            final_df = validated_df.drop(columns=['temp_id'])
+                                            # Показываем предупреждение, если были автозаполненные записи
+                                            auto_filled_count = 0
+                                            if 'AI_Comment' in ai_df.columns:
+                                                auto_filled_count = ai_df['AI_Comment'].astype(str).str.contains('Автозаполнение', na=False).sum()
+
+                                            # Также считаем записи, где обе категории == 'Не учитывается' и комментарий пустой
+                                            if 'Category_DDS' in ai_df.columns and 'Category_OPiU' in ai_df.columns:
+                                                auto_filled_count += int(((ai_df['Category_DDS'] == 'Не учитывается') & (ai_df['Category_OPiU'] == 'Не учитывается') & ai_df.get('AI_Comment').isna()).sum())
+
+                                            if auto_filled_count > 0:
+                                                st.warning(f"⚠️ {auto_filled_count} транзакций были автозаполнены как 'Не учитывается' из-за отсутствия ответов от AI. Проверьте вручную при необходимости.")
 
                                             st.session_state.state.final_df = final_df
                                             st.session_state.state.date_col = found_cols['date']
